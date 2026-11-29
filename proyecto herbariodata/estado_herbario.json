@@ -1,0 +1,15 @@
+{
+  "filtros": {
+    "search": "",
+    "family": "Todas",
+    "rank": "Todos",
+    "country": "Todos",
+    "sort": "complete",
+    "images": false,
+    "edible": false,
+    "veg": false,
+    "high": false
+  },
+  "cola": [],
+  "pestana": "Catálogo"
+}
