@@ -1,0 +1,935 @@
+import csv
+import heapq
+import json
+import math
+import os
+import random
+import re
+import time
+import traceback
+import unicodedata
+import zlib
+from bisect import bisect_left
+from collections import OrderedDict, namedtuple
+from functools import lru_cache
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import ttk, filedialog, messagebox
+"""
+Imports nuevos: heapq, re, unicodedata, bisect_left, 
+OrderedDict, namedtuple y lru_cache.
+"""
+
+
+
+
+"""Añadí la clave "exact": False a FILTROS_BASE, para el interruptor de coincidencia exacta."""
+FILTROS_BASE = {"search": "", "family": "Todas", "rank": "Todos", "country": "Todos",
+                "sort": "complete", "images": False, "edible": False, "veg": False, "high": False,
+                "exact": False}  # exact: el texto libre se busca como palabra completa en vez de subcadena
+
+
+
+
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 2. LÓGICA DE DATOS (funciones puras: no tocan la interfaz)
+# ═══════════════════════════════════════════════════════════════════════
+def cargar_datos(ruta=RUTA_DATOS):
+    """Lee las especies. Punto único para cambiar a una API (p. ej. Trefle) más adelante."""
+    with open(ruta, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def aplicar_correcciones(sp, cola):
+    """Devuelve una copia de la especie con las correcciones 'approved' ya contadas."""
+    mias = [c for c in cola if c["speciesId"] == sp["id"]]
+    hechos = {c["field"] for c in mias if c["status"] == "approved"}
+    cf = min(TOTAL_CAMPOS, sp["completeFields"] + len(hechos))
+    n = dict(sp)
+    n.update(completeFields=cf, pendingFields=TOTAL_CAMPOS - cf,
+             completeness=round(cf / TOTAL_CAMPOS * 100),
+             missingList=[m for m in sp["missingList"] if m not in hechos],
+             pendientes=sum(1 for c in mias if c["status"] == "pending"))
+    return n
+
+
+ORDEN_ATRIBUTO = ["Hortaliza comestible", "Comestible (no hortaliza)", "Uso silvestre / forrajero"]
+
+
+def dim_valor(sp, dim):
+    """Valor de una especie en una dimensión del pivote."""
+    if dim == "family":
+        return sp["family"]
+    if dim == "bioregion":
+        return sp["bioregion"]
+    if dim == "completenessBand":
+        return f"{sp['completeness']}% ({sp['completeFields']}/{TOTAL_CAMPOS})"
+    if dim == "imageStatus":
+        return "Con imagen" if sp["hasImage"] else "Sin imagen"
+    if dim == "attributeGroup":
+        if sp["vegetable"]:
+            return ORDEN_ATRIBUTO[0]
+        return ORDEN_ATRIBUTO[1] if sp["edible"] else ORDEN_ATRIBUTO[2]
+    return "Otro"
+
+
+def _celda(items, metrica):
+    if not items:
+        return None
+    if metrica == "count":
+        return len(items)
+    if metrica == "avgComplete":
+        return round(sum(s["completeness"] for s in items) / len(items), 1)
+    return round(sum(len(s["countries"]) for s in items) / len(items), 1)
+
+
+def pivote(lista, fila, col, metrica):
+    """Tabla pivote dinámica: devuelve (filas, columnas, matriz, tot_filas, tot_cols, total)."""
+    def orden(vals, dim):
+        if dim == "attributeGroup":
+            return [v for v in ORDEN_ATRIBUTO if v in vals]
+        return sorted(vals, reverse=(dim == "completenessBand"))
+    filas = orden({dim_valor(s, fila) for s in lista}, fila)
+    cols = orden({dim_valor(s, col) for s in lista}, col)
+    sel = lambda r=None, c=None: [s for s in lista if (r is None or dim_valor(s, fila) == r)
+                                  and (c is None or dim_valor(s, col) == c)]
+    matriz = [[_celda(sel(r, c), metrica) for c in cols] for r in filas]
+    return (filas, cols, matriz, [_celda(sel(r), metrica) for r in filas],
+            [_celda(sel(c=c), metrica) for c in cols], _celda(sel(), metrica))
+
+
+def exportar_csv(ruta, lista):
+    with open(ruta, "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.writer(fh)
+        w.writerow(["Nombre científico", "Nombre común (ES)", "Common name (EN)", "Familia", "Rango",
+                    "Completitud %", "Campos completos", "Campos pendientes", "Nº países",
+                    "Comestible", "Hortaliza", "Con imagen", "Biogeografía", "Países"])
+        for s in lista:
+            w.writerow([s["scientific"], s["commonEs"], s["commonEn"], s["family"], s["rank"],
+                        s["completeness"], s["completeFields"], s["pendingFields"], len(s["countries"]),
+                        "Sí" if s["edible"] else "No", "Sí" if s["vegetable"] else "No",
+                        "Sí" if s["hasImage"] else "No", s["bioregion"], "; ".join(s["countries"])])
+
+
+def conteo_por_pais(lista):
+    d = {}
+    for s in lista:
+        for p in s["countries"]:
+            d.setdefault(p, []).append(s)
+    return d
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 2B. MOTOR DE BÚSQUEDA Y FILTRADO (sin UI)
+#   · Combina TODOS los criterios con AND: texto libre + familia + rango + país + filtros rápidos.
+#   · Texto libre con coincidencia PARCIAL (subcadena) o EXACTA (palabra o frase completa),
+#     sin distinguir mayúsculas ni tildes, con exclusiones y búsqueda por campo.
+#   · Eficiencia: se indexa una sola vez; cada consulta intersecta conjuntos de posiciones (del más
+#     pequeño al más grande) y solo evalúa el texto sobre los candidatos que sobreviven.
+#   · Solo lectura: el motor nunca modifica la lista ni los diccionarios de origen; cada consulta
+#     devuelve una lista nueva que apunta a los mismos registros (sin copiarlos).
+#
+#   Sintaxis del cuadro de búsqueda (todos los términos se combinan con AND):
+#       rosa                 parcial: contiene "rosa" ("Rosa canina", "Rosaceae", "Frambuesa rosa"...)
+#       "rosa"               exacta: la palabra completa "rosa" ("Rosa canina", pero no "Rosaceae")
+#       "rubus idaeus"       exacta con varias palabras: la frase completa y consecutiva
+#       -rosa  /  -"rosa"    excluye las especies que coinciden
+#       familia:rosaceae     restringe el término a un campo (también con comillas o con "-")
+#   Campos: cientifico (sci), comun, es, en, familia, pais, bioregion (region).
+#   Con el interruptor «Coincidencia exacta» los términos sin comillas también se buscan completos.
+#
+#   Sugerencias («predicción»): MotorBusqueda.sugerir() propone especies mientras se escribe, tanto por
+#   autocompletado (prefijo: «frambu» → Frambueso) como por parecido cuando hay erratas («frambuezo»,
+#   «rubus idaeos», «rucola»). Tolera borrar, insertar, cambiar o intercambiar letras contiguas.
+# ═══════════════════════════════════════════════════════════════════════
+_TOKEN_CONSULTA = re.compile(r'(-)?(?:([^\W\d_]+):)?(?:"([^"]*)"?|(\S+))')
+_PALABRAS = re.compile(r"\w+")
+_VACIO = frozenset()
+
+# alias del cuadro de búsqueda -> campos indexados donde se busca
+CAMPOS_TEXTO = {"cientifico": ("scientific",), "sci": ("scientific",),
+                "comun": ("commonEs", "commonEn"), "es": ("commonEs",), "en": ("commonEn",),
+                "familia": ("family",), "pais": ("countries",),
+                "bioregion": ("bioregion",), "region": ("bioregion",)}
+CAMPOS_LIBRES = ("todos",)  # sin prefijo: nombre científico, comunes (EN/ES) y familia
+
+# campo indexado -> trozos de texto de cada especie que lo componen
+_EXTRACTORES = {
+    "scientific": lambda sp: [sp.get("scientific", "")],
+    "commonEs": lambda sp: [sp.get("commonEs", "")],
+    "commonEn": lambda sp: [sp.get("commonEn", "")],
+    "family": lambda sp: [sp.get("family", "")],
+    "bioregion": lambda sp: [sp.get("bioregion", "")],
+    "countries": lambda sp: list(sp.get("countries", [])) + [PAISES_ES[c] for c in sp.get("countries", []) if c in PAISES_ES],
+    "todos": lambda sp: [sp.get(k, "") for k in ("scientific", "commonEn", "commonEs", "family")],
+}
+
+Termino = namedtuple("Termino", "campos valor exacto negado aguja")
+Sugerencia = namedtuple("Sugerencia", "id nombre etiqueta similar puntaje")
+
+
+def _tope_erratas(n):
+    """Ediciones que se toleran según la longitud de la palabra escrita (más larga = más margen)."""
+    return 1 if n <= 7 else 2
+
+
+def distancia(a, b, tope):
+    """Distancia de Damerau-Levenshtein (borrar, insertar, cambiar o intercambiar letras contiguas),
+    acotada: devuelve tope+1 en cuanto se sabe que la distancia real supera `tope`."""
+    if abs(len(a) - len(b)) > tope:
+        return tope + 1
+    if a == b:
+        return 0
+    previa2, previa = None, list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        fila = [i]
+        for j, cb in enumerate(b, 1):
+            c = min(previa[j] + 1, fila[j - 1] + 1, previa[j - 1] + (ca != cb))
+            if i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == cb:
+                c = min(c, previa2[j - 2] + 1)  # intercambio: «idaeus» ↔ «idaues»
+            fila.append(c)
+        if min(fila) > tope:
+            return tope + 1
+        previa2, previa = previa, fila
+    return min(previa[-1], tope + 1)
+
+
+@lru_cache(maxsize=65536)  # países, familias y regiones se repiten miles de veces al indexar
+def normalizar(texto):
+    """Minúsculas, sin tildes ni signos: 'Frambuéso, Raspberry' -> 'frambueso raspberry'."""
+    base = unicodedata.normalize("NFKD", str(texto).casefold())
+    return " ".join(_PALABRAS.findall("".join(ch for ch in base if not unicodedata.combining(ch))))
+
+
+def _texto_indexado(partes):
+    """Texto de un campo listo para buscar: ' trozo uno  trozo dos '.
+    El espacio de relleno permite la coincidencia exacta por palabra (' rosa ' in texto) y el doble espacio
+    entre trozos impide que una frase de varias palabras 'cruce' de un nombre a otro."""
+    return " " + "  ".join(normalizar(p) for p in partes) + " "
+
+
+def analizar_consulta(texto, exacto=False):
+    """Descompone el texto libre en términos. Una comilla sin cerrar vale hasta el final del texto."""
+    terminos = []
+    for m in _TOKEN_CONSULTA.finditer(texto or ""):
+        neg, campo, frase, palabra = m.groups()
+        entre_comillas = frase is not None
+        crudo = frase if entre_comillas else palabra
+        campos = CAMPOS_LIBRES
+        if campo:
+            if normalizar(campo) in CAMPOS_TEXTO:
+                campos = CAMPOS_TEXTO[normalizar(campo)]
+            else:  # "algo:otra" no es un campo conocido: se busca como texto normal
+                crudo = f"{campo} {crudo}"
+        valor = normalizar(crudo)
+        if valor:
+            completo = entre_comillas or exacto
+            terminos.append(Termino(campos, valor, completo, bool(neg), f" {valor} " if completo else valor))
+    return terminos
+
+
+def restricciones_activas(f):
+    """Cuántos criterios (sin contar el orden) se apartan de FILTROS_BASE."""
+    n = 0
+    for k, v in f.items():
+        if k == "sort":
+            continue
+        if k == "search":
+            v = v.strip()
+        if k == "exact" and not f.get("search", "").strip():
+            continue  # sin texto, la coincidencia exacta no restringe nada
+        n += v != FILTROS_BASE[k]
+    return n
+
+
+class MotorBusqueda:
+    """Índice en memoria + consulta multicriterio sobre una lista de especies (solo lectura).
+
+    Construcción O(n) una vez; después cada consulta cuesta lo que cuesten sus candidatos:
+      1. Cada criterio discreto (familia, rango, país, imagen, comestible, hortaliza, completitud)
+         tiene un conjunto de posiciones precalculado; se intersectan empezando por el más pequeño.
+      2. El texto libre se evalúa solo sobre los candidatos que quedan, con las cadenas ya normalizadas.
+      3. El orden usa claves precalculadas y ordena enteros (posiciones), no diccionarios.
+    Las consultas recientes se recuerdan (caché LRU): borrar una letra en el buscador es instantáneo."""
+    UMBRAL_ALTA = 60         # "Completitud ≥ 60%"
+    CACHE_MAX = 32           # consultas recordadas
+    CACHE_FILAS_MAX = 50000  # no se recuerdan resultados más grandes que esto (memoria)
+
+    def __init__(s, datos):
+        s._cache = OrderedDict()
+        s._cargar(datos)
+
+    # ---------- construcción del índice ----------
+    def _cargar(s, datos):
+        s._datos = tuple(datos)  # referencias a los registros originales; nunca se escribe en ellos
+        s._cache.clear()
+        s._txt = {campo: [] for campo in _EXTRACTORES}
+        familia, rango, pais, img, comestible, hortaliza = {}, {}, {}, [], [], []
+        for i, sp in enumerate(s._datos):
+            for campo, extraer in _EXTRACTORES.items():
+                s._txt[campo].append(_texto_indexado(extraer(sp)))
+            familia.setdefault(sp.get("family"), []).append(i)
+            rango.setdefault(sp.get("rank"), []).append(i)
+            for c in sp.get("countries", ()):
+                pais.setdefault(c, []).append(i)
+            if sp.get("hasImage"):
+                img.append(i)
+            if sp.get("edible"):
+                comestible.append(i)
+            if sp.get("vegetable"):
+                hortaliza.append(i)
+        s._familia = {k: frozenset(v) for k, v in familia.items()}
+        s._rango = {k: frozenset(v) for k, v in rango.items()}
+        s._pais = {k: frozenset(v) for k, v in pais.items()}
+        s._img, s._comestible, s._hortaliza = frozenset(img), frozenset(comestible), frozenset(hortaliza)
+        # Vocabulario de nombres para sugerir: palabra -> posiciones, lista ordenada (prefijos con bisect)
+        # e índice de bigramas (filtra candidatos de la búsqueda aproximada sin recorrer todo el vocabulario).
+        vocab = {}
+        for i, texto in enumerate(s._txt["todos"]):
+            for palabra in texto.split():
+                vocab.setdefault(palabra, []).append(i)
+        s._vocab = {w: frozenset(p) for w, p in vocab.items()}
+        s._palabras = sorted(s._vocab)
+        s._bigramas, s._por_largo = {}, {}
+        for k, w in enumerate(s._palabras):
+            s._por_largo.setdefault(len(w), []).append(k)
+            for b in {w[j:j + 2] for j in range(len(w) - 1)}:
+                s._bigramas.setdefault(b, []).append(k)
+        s._claves = {"alpha": [sp["scientific"] for sp in s._datos],
+                     "countries": [(-len(sp["countries"]), sp["scientific"]) for sp in s._datos],
+                     "recent": [sp["recentOrder"] for sp in s._datos]}
+        s._indexar_metricas()
+
+    def _indexar_metricas(s):
+        """Lo único que cambia al aprobar correcciones: la completitud (filtro ≥ 60% y orden por completitud)."""
+        s._alta = frozenset(i for i, sp in enumerate(s._datos) if sp["completeness"] >= s.UMBRAL_ALTA)
+        s._claves["complete"] = [(-sp["completeness"], sp["scientific"]) for sp in s._datos]
+        s._cache.clear()
+
+    def actualizar(s, datos, reconstruir=False):
+        """Adopta una versión nueva de los datos. Si son las mismas especies en el mismo orden (como tras
+        aplicar_correcciones, que solo toca completitud) se reaprovecha el índice de texto; si no, se reconstruye.
+        Usa reconstruir=True si se cambió cualquier otro campo (nombres, países, imagen...)."""
+        nuevos = tuple(datos)
+        iguales = (not reconstruir and len(nuevos) == len(s._datos)
+                   and all(a["id"] == b["id"] for a, b in zip(nuevos, s._datos)))
+        if iguales:
+            s._datos = nuevos
+            s._indexar_metricas()
+        else:
+            s._cargar(nuevos)
+
+    # ---------- consulta ----------
+    def consultar(s, f):
+        """Lista NUEVA con los registros que cumplen todos los criterios de `f`, ya ordenada.
+        Los elementos son los mismos diccionarios de la fuente (sin copiar): tratarlos como solo lectura."""
+        v = {**FILTROS_BASE, **f}
+        clave = tuple(v[k].strip() if k == "search" else v[k] for k in FILTROS_BASE)
+        pos = s._cache.get(clave)
+        if pos is None:
+            pos = tuple(s._resolver(v))
+            if len(pos) <= s.CACHE_FILAS_MAX:
+                s._cache[clave] = pos
+                if len(s._cache) > s.CACHE_MAX:
+                    s._cache.popitem(last=False)
+        else:
+            s._cache.move_to_end(clave)
+        datos = s._datos
+        return [datos[i] for i in pos]
+
+    def cuentas(s):
+        """Cuántas especies cumplen cada filtro rápido (para las etiquetas de los chips), sin recorrer los datos."""
+        return {"images": len(s._img), "edible": len(s._comestible), "veg": len(s._hortaliza), "high": len(s._alta)}
+
+    def _resolver(s, v):
+        # 1) Criterios discretos -> conjuntos de posiciones, intersectados del más pequeño al más grande.
+        conjuntos = []
+        if v["family"] != "Todas":
+            conjuntos.append(s._familia.get(v["family"], _VACIO))
+        if v["rank"] != "Todos":
+            conjuntos.append(s._rango.get(v["rank"], _VACIO))
+        if v["country"] != "Todos":
+            conjuntos.append(s._pais.get(v["country"], _VACIO))
+        for k, conjunto in (("images", s._img), ("edible", s._comestible), ("veg", s._hortaliza), ("high", s._alta)):
+            if v[k]:
+                conjuntos.append(conjunto)
+        if conjuntos:
+            conjuntos.sort(key=len)
+            cand = conjuntos[0]
+            for otro in conjuntos[1:]:
+                if not cand:
+                    break
+                cand = cand & otro
+            cand = sorted(cand)  # vuelve al orden original de la fuente (el orden final es estable)
+        else:
+            cand = range(len(s._datos))
+        # 2) Texto libre: solo sobre los candidatos. Primero los términos positivos más largos (más selectivos).
+        terminos = analizar_consulta(v["search"], v["exact"])
+        if terminos:
+            terminos.sort(key=lambda t: (t.negado, -len(t.valor)))
+            cand = [i for i in cand if all(s._cumple(i, t) for t in terminos)]
+        # 3) Orden con claves precalculadas.
+        claves = s._claves.get(v["sort"], s._claves["complete"])
+        return sorted(cand, key=claves.__getitem__)
+
+    def _cumple(s, i, t):
+        hallado = any(t.aguja in s._txt[campo][i] for campo in t.campos)
+        return hallado != t.negado
+
+    # ---------- sugerencias ----------
+    def _palabras_cercanas(s, tok):
+        """Palabras del vocabulario que 'pueden ser' lo que se quiso escribir: {palabra: (puntaje, aproximada)}.
+        Primero autocompletado por prefijo; solo si no hay ninguno se prueba la búsqueda con erratas
+        (la palabra completa con ≥3 letras; un comienzo de palabra con errata, con ≥5)."""
+        pal, out = s._palabras, {}
+        k = bisect_left(pal, tok)
+        while k < len(pal) and pal[k].startswith(tok) and len(out) < 500:
+            w = pal[k]
+            out[w] = (1.0 if w == tok else 0.8 + 0.1 * len(tok) / len(w), False)
+            k += 1
+        if out or len(tok) < 3:
+            return out
+        tope = _tope_erratas(len(tok))
+        # Candidatos sin recorrer todo el vocabulario. Cada edición (cambiar, borrar, insertar o intercambiar
+        # letras contiguas) destruye como máximo 3 bigramas de lo escrito; por tanto, una palabra a ≤ tope ediciones
+        # conserva al menos uno de CUALQUIERA 3·tope+1 bigramas distintos de lo escrito. Basta unir las listas de
+        # los más raros y comprobar la distancia real. Con palabras cortas (pocos bigramas) se miran las de largo similar.
+        bigramas = list({tok[j:j + 2] for j in range(len(tok) - 1)})
+        corta = len(bigramas) < 3 * tope + 1  # ≤4 letras: demasiado ambigua para corregir un comienzo de palabra
+        if not corta:
+            bigramas.sort(key=lambda b: len(s._bigramas.get(b, ())))
+            candidatos = set()
+            for b in bigramas[:3 * tope + 1]:
+                candidatos.update(s._bigramas.get(b, ()))
+        else:
+            candidatos = {k for n in range(len(tok) - tope, len(tok) + tope + 1) for k in s._por_largo.get(n, ())}
+        for k in candidatos:
+            w = pal[k]
+            mejor = 0.0
+            d = distancia(tok, w, tope)
+            if d <= tope:
+                mejor = 0.75 * (1 - d / max(len(tok), len(w)))
+            if not corta and len(w) > len(tok):  # palabra aún incompleta y con errata: se compara con su comienzo
+                tp = max(1, tope - 1)
+                dp = distancia(tok, w[:len(tok)], tp)
+                if dp <= tp:
+                    mejor = max(mejor, 0.65 * (1 - dp / len(tok)))
+            if mejor > 0:
+                out[w] = (mejor, True)
+        return out
+
+    def sugerir(s, texto, limite=6):
+        """Especies que probablemente se están buscando, aunque el texto esté incompleto o tenga erratas.
+        Cada palabra libre del texto se empareja con palabras del vocabulario (prefijo o parecido) y la especie
+        debe cubrir todas las que tengan candidatos. Ignora los términos con campo o con «-». Devuelve
+        [Sugerencia(id, nombre, etiqueta, similar, puntaje)], mejores primero; `similar` indica que hubo corrección."""
+        palabras = []
+        for t in analizar_consulta(texto):
+            if not t.negado and t.campos == CAMPOS_LIBRES:
+                palabras.extend(t.valor.split())
+        if sum(map(len, palabras)) < 2:
+            return []
+        acum = None
+        for tok in palabras:
+            cercanas = s._palabras_cercanas(tok)
+            if not cercanas:
+                continue
+            mejor = {}
+            for w, (p, aprox) in cercanas.items():
+                for i in s._vocab[w]:
+                    if i not in mejor or p > mejor[i][0]:
+                        mejor[i] = (p, aprox)
+            acum = ({i: [v] for i, v in mejor.items()} if acum is None
+                    else {i: acum[i] + [mejor[i]] for i in acum if i in mejor})
+            if not acum:
+                return []
+        if not acum:
+            return []
+        datos = s._datos
+        punt = {i: sum(p for p, _ in v) / len(v) for i, v in acum.items()}
+        mejores = heapq.nsmallest(limite, acum, key=lambda i: (-punt[i], datos[i]["scientific"], i))
+        res = []
+        for i in mejores:
+            sp = datos[i]
+            es = sp.get("commonEs", "")
+            res.append(Sugerencia(sp["id"], sp["scientific"], f"{sp['scientific']} · {es}" if es else sp["scientific"],
+                                  any(a for _, a in acum[i]), round(punt[i], 3)))
+        return res
+
+
+def filtrar(datos, f):
+    """Atajo sin estado (scripts y pruebas): construye un motor temporal y consulta una vez.
+    La aplicación usa un MotorBusqueda persistente para no reindexar en cada consulta."""
+    return MotorBusqueda(datos).consultar(f)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+class App(tk.Tk):
+    NOMBRES = ["Resumen", "Taxonomía", "Pivote", "Mapa", "Calidad", "Catálogo"]
+
+    def __init__(s):
+        super().__init__()
+        s.withdraw()  # la acuarela se genera con la ventana oculta
+        s.title("HerbarioData · Explorador de Biodiversidad Vegetal")
+        w = min(1440, s.winfo_screenwidth() - 60)
+        h = min(900, s.winfo_screenheight() - 100)
+        s.geometry(f"{w}x{h}+{max(0, (s.winfo_screenwidth() - w) // 2)}+{max(0, (s.winfo_screenheight() - h) // 3)}")
+        s.minsize(min(1180, w), min(740, h))
+        s.configure(bg=CREMA)
+        elegir_fuentes()
+        s._estilos()
+        MOTOR.iniciar(s, w, h)
+        s.deiconify()
+        s.update()
+        s.escenario = Escenario(s)
+        s.escenario.place(x=0, y=0, relwidth=1, relheight=1)
+        s.splash = Pantalla(s)  # se crea después: queda encima de todo
+        s.cola, s.sel_id, s.sel_pais, s._job, s._reconf, s._errores = [], None, None, None, None, 0
+        s.paginas, s.actual, s._guardado = {}, "Resumen", {}
+        s._t0, s._i = time.time(), 0
+        s._pasos = [
+            ("Leyendo las especies…", s._p_datos),
+            ("Preparando la cabecera…", s._p_cabecera),
+            ("Armando los filtros…", s._p_filtros),
+            ("Montando la navegación…", s._p_nav),
+            ("Construyendo los paneles…", s._p_paginas),
+            ("Calculando indicadores…", s.refrescar),
+            ("Pintando el cristal…", s._p_cristal),
+            ("¡Todo listo!", lambda: None),
+        ]
+        s.after(120, s._siguiente)
+
+    # ---------- carga por pasos (la pantalla de carga sigue animada entre paso y paso) ----------
+    def _siguiente(s):
+        if s._i >= len(s._pasos):
+            return s._terminar()
+        msg, fn = s._pasos[s._i]
+        s.splash.fijar(s._i / len(s._pasos), msg)
+        s.update_idletasks()
+        try:
+            fn()
+        except Exception as e:
+            traceback.print_exc()
+            messagebox.showerror("HerbarioData", f"No se pudo iniciar la aplicación:\n\n{e}")
+            s.destroy()
+            return
+        s._i += 1
+        s.splash.fijar(s._i / len(s._pasos))
+        s.after(45, s._siguiente)
+
+    def _terminar(s):
+        resto = int(SPLASH_MIN_MS - (time.time() - s._t0) * 1000)
+        if resto > 0:
+            s.after(min(resto, 120), s._terminar)
+            return
+        s.splash.fijar(1.0, "¡Todo listo!")
+        s.after(450, lambda: s.splash.salir(s._arranque))
+
+    def _arranque(s):
+        s.toast_lbl = tk.Label(s, text="", bg=BOSQUE, fg=CREMA, font=(FUENTE, 10, "bold"), padx=18, pady=9)
+        s.bind("<Control-f>", lambda e: s.e_buscar.focus_set())
+        s.bind("<Escape>", lambda e: s.limpiar())
+        for i, n in enumerate(s.NOMBRES):
+            s.bind(f"<Control-Key-{i + 1}>", lambda e, n=n: s.goto(n))
+        s.bind("<Configure>", s._on_conf)
+        s.protocol("WM_DELETE_WINDOW", s._cerrar)
+        s.paginas[s.actual].on_show()  # vuelve a lanzar las animaciones de los gráficos
+        if not MOTOR.ok:
+            s.toast("Tip: instala Pillow (pip install pillow) para el fondo de acuarela y el cristal")
+
+    # ---------- estilos ttk ----------
+    def _estilos(s):
+        st = ttk.Style(s)
+        st.theme_use("clam")
+        st.configure("Treeview", background=PAPEL, fieldbackground=PAPEL, foreground=INK, rowheight=28,
+                     borderwidth=0, font=(FUENTE, 10))
+        st.configure("Treeview.Heading", background="#E4DAC4", foreground=BOSQUE, font=(FUENTE, 10, "bold"),
+                     relief="flat", padding=6)
+        st.map("Treeview", background=[("selected", BOSQUE)], foreground=[("selected", CREMA)])
+        st.map("Treeview.Heading", background=[("active", DUSTY)])
+        st.configure("TCombobox", fieldbackground=PAPEL, background=SOFT, foreground=INK, arrowcolor=BOSQUE,
+                     bordercolor=DUSTY, lightcolor=PAPEL, darkcolor=PAPEL, padding=4)
+        st.map("TCombobox", fieldbackground=[("readonly", PAPEL)], selectbackground=[("readonly", PAPEL)],
+               selectforeground=[("readonly", INK)])
+        st.configure("Suave.TCombobox", fieldbackground=PAPEL, background=PAPEL, foreground=INK, arrowcolor=BOSQUE,
+                     bordercolor=PAPEL, lightcolor=PAPEL, darkcolor=PAPEL, borderwidth=0, padding=4, arrowsize=14)
+        st.map("Suave.TCombobox", fieldbackground=[("readonly", PAPEL)], background=[("active", PAPEL), ("readonly", PAPEL)],
+               bordercolor=[("focus", PAPEL)], lightcolor=[("focus", PAPEL)], darkcolor=[("focus", PAPEL)],
+               selectbackground=[("readonly", PAPEL)], selectforeground=[("readonly", INK)])
+        st.configure("Vertical.TScrollbar", background=DUSTY, troughcolor=SOFT, bordercolor=PAPEL, arrowcolor=BOSQUE)
+        s.option_add("*TCombobox*Listbox.background", PAPEL)
+        s.option_add("*TCombobox*Listbox.foreground", INK)
+        s.option_add("*TCombobox*Listbox.selectBackground", BOSQUE)
+        s.option_add("*TCombobox*Listbox.selectForeground", CREMA)
+        s.option_add("*TCombobox*Listbox.font", (FUENTE, 10))
+
+    # ---------- pasos de construcción ----------
+    def _p_datos(s):
+        s.base = cargar_datos()
+        s._guardado = s._leer_estado()
+        s.cola = s._guardado.get("cola", [])
+        s.data = [aplicar_correcciones(x, s.cola) for x in s.base]
+        s.motor = MotorBusqueda(s.data)
+        s.filtered = list(s.data)
+        s.sel_id = s.data[0]["id"] if s.data else None
+
+    def _p_cabecera(s):
+        s.cab = Vidrio(s.escenario, radio=24, padx=24, pady=14)
+        s.cab.pack(fill="x", padx=26, pady=(22, 6))
+        izq = Fondo(s.cab)
+        izq.pack(side="left")
+        if MOTOR.ok:
+            s._logo = ImageTk.PhotoImage(logo_pil(54))
+            Etq(izq, image=s._logo).pack(side="left", padx=(0, 10))
+        txt = Fondo(izq)
+        txt.pack(side="left")
+        Etq(txt, text="HERBARIODATA · ÍNDICE BOTÁNICO TREFLE", font=(FUENTE, 8, "bold"), fg=BOT).pack(anchor="w")
+        s.h1 = Etq(txt, text="Explorador de Biodiversidad Vegetal y Calidad Taxonómica", font=(TITULO, 21, "bold"),
+                   fg=BOSQUE)
+        s.h1.pack(anchor="w")
+        Etq(txt, text="Panel analítico para segmentar registros botánicos, auditar campos pendientes y cartografiar especies.",
+            font=(FUENTE, 10), fg=MUTED).pack(anchor="w")
+        der = Fondo(s.cab)
+        der.pack(side="right")
+        fila = Fondo(der)
+        fila.pack(anchor="e")
+        Boton(fila, "↺  Restablecer filtros", s.limpiar).pack(side="left", padx=(0, 8))
+        Boton(fila, "⭳  Exportar CSV filtrado", s.exportar, primario=True).pack(side="left")
+        Etq(der, text="Modo lectura · Muestra Top-20 Trefle  (Ctrl+F busca · Esc limpia)", font=(FUENTE, 8),
+            fg=MUTED).pack(anchor="e", pady=(8, 0))
+
+    def _p_filtros(s):
+        s.cuerpo = Fondo(s.escenario)
+        s.cuerpo.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        s.cuerpo.columnconfigure(1, weight=1)
+        s.cuerpo.rowconfigure(0, weight=1)
+        s._panel_filtros(s.cuerpo, s._guardado.get("filtros", {}))
+        s.der = Fondo(s.cuerpo)
+        s.der.grid(row=0, column=1, sticky="nsew")
+        s.der.columnconfigure(0, weight=1)
+        s.der.rowconfigure(1, weight=1)
+
+    def _p_nav(s):
+        s.tabs = BarraNav(s.der, s.NOMBRES, s.goto)
+        s.tabs.grid(row=0, column=0, sticky="w", padx=(16, 0), pady=(16, 0))
+        Etq(s.der, text="Ctrl+1…6 cambia de pestaña", font=(FUENTE, 8), fg=MUTED).grid(
+            row=0, column=0, sticky="e", padx=(0, 18), pady=(16, 0))
+        s.cont = Fondo(s.der)
+        s.cont.grid(row=1, column=0, sticky="nsew")
+        s.cont.columnconfigure(0, weight=1)
+        s.cont.rowconfigure(0, weight=1)
+
+    def _p_paginas(s):
+        clases = [PaginaResumen, PaginaTaxonomia, PaginaPivote, PaginaMapa, PaginaCalidad, PaginaCatalogo]
+        s.paginas = {n: c(s.cont, s) for n, c in zip(s.NOMBRES, clases)}
+        for p in s.paginas.values():
+            p.grid(row=0, column=0, sticky="nsew")
+        guardada = s._guardado.get("pestana")
+        s.actual = guardada if guardada in s.NOMBRES else "Resumen"
+        s.tabs.select(s.NOMBRES.index(s.actual), animar=False)
+        s.paginas[s.actual].tkraise()
+
+    def _p_cristal(s):
+        """Pinta el cristal de la pestaña visible y de todas las demás (así cambiar de pestaña es instantáneo)."""
+        s.vidriar()
+        real = s.actual
+        for n, p in s.paginas.items():
+            if n != real:
+                s.actual, p._sucia = n, False
+                s.vidriar(p)
+        s.actual = real
+
+    # ---------- cristal: reconstruye las imágenes de fondo ----------
+    def vidriar(s, raiz=None):
+        """Recalcula el cristal de la raíz indicada (por defecto toda la ventana visible)."""
+        if not MOTOR.ok:
+            return
+        s.update_idletasks()
+        W, H = s.winfo_width(), s.winfo_height()
+        MOTOR.rx, MOTOR.ry = s.winfo_rootx(), s.winfo_rooty()
+        if (W, H) != MOTOR.tam and W > 300 and H > 300:
+            MOTOR.preparar(W, H)
+        s._recorrer(raiz or s.escenario)
+
+    def _recorrer(s, w):
+        if isinstance(w, Pagina) and w is not s.paginas.get(s.actual):
+            w._sucia = True  # se reconstruye al abrirla
+            return
+        f = getattr(w, "construir", None)
+        if f is not None:
+            try:
+                f()
+            except Exception:
+                s._errores += 1
+                if s._errores <= 3:
+                    traceback.print_exc()
+        for c in w.winfo_children():
+            s._recorrer(c)
+
+    def _on_conf(s, e):
+        if e.widget is not s:
+            return
+        if s._reconf:
+            s.after_cancel(s._reconf)
+        s._reconf = s.after(160, s._reconstruir)
+
+    def _reconstruir(s):
+        s._reconf = None
+        s.vidriar()
+
+    # ---------- panel lateral de consulta ----------
+    def _panel_filtros(s, parent, ini):
+        p = Vidrio(parent, radio=22, padx=16, pady=14, width=290)
+        p.grid(row=0, column=0, sticky="ns", padx=(16, 0), pady=16)
+        p.grid_propagate(False)
+        p.pack_propagate(False)
+        titulo_seccion(p, "Consulta multicriterio", "Todos los filtros se combinan entre sí").pack(anchor="w")
+        s.n_activos = Etq(p, text="Sin restricciones activas", font=(FUENTE, 9, "bold"), fg=BOT)
+        s.n_activos.pack(anchor="w", pady=(2, 8))
+        base = dict(FILTROS_BASE)
+        base.update({k: v for k, v in ini.items() if k in base})
+        s.f = {"search": tk.StringVar(value=base["search"]), "family": tk.StringVar(value=base["family"]),
+               "rank": tk.StringVar(value=base["rank"]), "country": tk.StringVar(value=base["country"]),
+               "sort": tk.StringVar(value=base["sort"]), "images": tk.BooleanVar(value=base["images"]),
+               "edible": tk.BooleanVar(value=base["edible"]), "veg": tk.BooleanVar(value=base["veg"]),
+               "high": tk.BooleanVar(value=base["high"]), "exact": tk.BooleanVar(value=base["exact"])}
+        lab = lambda t: Etq(p, text=t, font=(FUENTE, 9, "bold"), fg=INK).pack(anchor="w", pady=(8, 2))
+        lab("Nombre científico o común")
+        s.e_buscar = campo(p, textvariable=s.f["search"])
+        s.e_buscar.pack(fill="x")
+        s.chip_exacta = Chip(p, "Coincidencia exacta", s.f["exact"])
+        s.chip_exacta.pack(anchor="w", pady=(6, 0))
+        s.chip_exacta.sync()
+        Etq(p, text='Exacta: "rosa" · Excluir: -rosa · Campo: familia:rosaceae', font=(FUENTE, 8), fg=MUTED,
+            wraplength=256, justify="left").pack(anchor="w", pady=(4, 0))
+        # Desplegable de sugerencias: se coloca encima (place) para no mover el resto del panel
+        s.lb_sug = tk.Listbox(p, height=5, activestyle="none", exportselection=False, relief="flat", bd=0, bg=PAPEL,
+                              fg=INK, selectbackground=BOSQUE, selectforeground=CREMA, highlightthickness=1,
+                              highlightbackground=DUSTY, highlightcolor=BOSQUE, font=(FUENTE, 9))
+        s._sug, s._sug_off, s._sug_elegido = [], 0, ""
+        en = s.e_buscar.entry
+        en.bind("<Down>", s._sug_foco)
+        en.bind("<Escape>", s._sug_esc)
+        en.bind("<FocusOut>", lambda e: s.after(150, s._sug_cerrar_sin_foco))
+        s.lb_sug.bind("<ButtonRelease-1>", lambda e: s._sug_aplicar(s.lb_sug.nearest(e.y)))
+        s.lb_sug.bind("<Return>", lambda e: s._sug_aplicar(next(iter(s.lb_sug.curselection()), -1)))
+        s.lb_sug.bind("<Escape>", s._sug_esc)
+        s.lb_sug.bind("<FocusOut>", lambda e: s.after(150, s._sug_cerrar_sin_foco))
+        fams = ["Todas"] + sorted({x["family"] for x in s.base})
+        lab("Familia botánica")
+        Combo(p, textvariable=s.f["family"], values=fams, state="readonly").pack(fill="x")
+        lab("Rango taxonómico")
+        Combo(p, textvariable=s.f["rank"], values=["Todos"] + [r[0] for r in RANGOS], state="readonly").pack(fill="x")
+        lab("País de distribución")
+        s.cb_pais = Combo(p, state="readonly")
+        paises = sorted({c for x in s.base for c in x["countries"]}, key=lambda c: PAISES_ES.get(c, c))
+        s.cb_pais.config(values=["Todos"] + [PAISES_ES.get(c, c) for c in paises])
+        s._es2en = {PAISES_ES.get(c, c): c for c in paises}
+        s.cb_pais.set(PAISES_ES.get(base["country"], base["country"]))
+        s.cb_pais.pack(fill="x")
+        s.cb_pais.bind("<<ComboboxSelected>>", lambda e: s.f["country"].set(s._es2en.get(s.cb_pais.get(), "Todos")))
+        lab("Ordenamiento")
+        s.cb_orden = Combo(p, values=list(ORDENES.values()), state="readonly")
+        s.cb_orden.set(ORDENES[base["sort"]])
+        s.cb_orden.pack(fill="x")
+        s.cb_orden.bind("<<ComboboxSelected>>",
+                        lambda e: s.f["sort"].set(next(k for k, v in ORDENES.items() if v == s.cb_orden.get())))
+        lab("Solo mostrar")
+        s.chips = {}
+        for k, t in (("images", "Con imagen"), ("edible", "Comestibles"), ("veg", "Hortalizas"),
+                     ("high", "Completitud ≥ 60%")):
+            ch = Chip(p, t, s.f[k])
+            ch.pack(anchor="w", pady=2)
+            s.chips[k] = (ch, t)
+            ch.sync()
+        Boton(p, "Limpiar consulta", s.limpiar).pack(anchor="w", pady=(14, 0))
+        s.resultado = Etq(p, text="", font=(TITULO, 12, "bold"), fg=BOSQUE, justify="left")
+        s.resultado.pack(anchor="w", pady=(14, 0))
+        for v in s.f.values():
+            v.trace_add("write", lambda *a: s._pedir())
+
+    # ---------- flujo de datos ----------
+    def valores(s):
+        return {k: v.get() for k, v in s.f.items()}
+
+    def _pedir(s):
+        """Antirrebote: espera 120 ms tras el último cambio para no recalcular en cada tecla."""
+        if s._job:
+            s.after_cancel(s._job)
+        s._job = s.after(120, s.refrescar)
+
+    def refrescar(s):
+        s._job = None
+        valores = s.valores()
+        s.filtered = s.motor.consultar(valores)
+        n = restricciones_activas(valores)
+        s.n_activos.config(text="Sin restricciones activas" if not n else f"{n} restricción(es) activa(s)")
+        s.resultado.config(text=f"{len(s.filtered)} de {len(s.data)}\nespecies coinciden")
+        cuentas = s.motor.cuentas()
+        for k, (ch, t) in s.chips.items():
+            ch.set_texto(f"{t}  ({cuentas[k]})")
+        if s.sel_id not in [x["id"] for x in s.filtered] and s.filtered:
+            s.sel_id = s.filtered[0]["id"]
+        s._actualizar_sugerencias(valores["search"])
+        s.paginas[s.actual].on_show()
+    
+    # ---------- sugerencias del buscador ----------
+    def _foco(s):
+        try:
+            return s.focus_get()
+        except (KeyError, tk.TclError):  # tkinter no sabe nombrar el desplegable interno de algunos Combobox
+            return None
+
+    def _actualizar_sugerencias(s, texto):
+        sugs = []
+        if texto.strip() and texto.strip() != s._sug_elegido and s._foco() in (s.e_buscar.entry, s.lb_sug):
+            sugs = s.motor.sugerir(texto, limite=5)
+        if not sugs:
+            s.lb_sug.place_forget()
+            return
+        s._sug = sugs
+        s._sug_off = 1 if all(x.similar for x in sugs) else 0  # fila de cabecera «¿Quisiste decir…?»
+        s.lb_sug.delete(0, "end")
+        if s._sug_off:
+            s.lb_sug.insert("end", "¿Quisiste decir…?")
+            s.lb_sug.itemconfig(0, fg=MUTED, selectforeground=MUTED, selectbackground=PAPEL)
+        for x in sugs:
+            s.lb_sug.insert("end", x.etiqueta)
+        s.lb_sug.config(height=len(sugs) + s._sug_off)
+        s.lb_sug.place(in_=s.e_buscar, x=0, y=2, rely=1.0, relwidth=1.0)
+        s.lb_sug.lift()
+
+    def _sug_aplicar(s, idx):
+        k = idx - s._sug_off
+        if 0 <= k < len(s._sug):
+            s._sug_elegido = s._sug[k].nombre
+            s.f["search"].set(s._sug_elegido)
+            s.lb_sug.place_forget()
+            s.e_buscar.entry.focus_set()
+            s.e_buscar.entry.icursor("end")
+        return "break"
+
+    def _sug_foco(s, e=None):
+        """Flecha abajo en el buscador: pasa el foco a la lista de sugerencias."""
+        if s.lb_sug.winfo_ismapped():
+            s.lb_sug.focus_set()
+            s.lb_sug.selection_clear(0, "end")
+            s.lb_sug.selection_set(s._sug_off)
+            s.lb_sug.activate(s._sug_off)
+            return "break"
+
+    def _sug_esc(s, e=None):
+        """Esc cierra primero las sugerencias; si no hay ninguna visible, sigue su camino (limpiar consulta)."""
+        if s.lb_sug.winfo_ismapped():
+            s.lb_sug.place_forget()
+            s.e_buscar.entry.focus_set()
+            return "break"
+
+    def _sug_cerrar_sin_foco(s):
+        if s._foco() not in (s.e_buscar.entry, s.lb_sug):
+            s.lb_sug.place_forget()
+
+    def recomputar(s):
+        s.data = [aplicar_correcciones(x, s.cola) for x in s.base]
+        s.motor.actualizar(s.data)
+        s.refrescar()
+
+    # ---------- acciones compartidas por las páginas ----------
+    def goto(s, nombre):
+        if nombre == s.actual:
+            return
+        p = s.paginas[nombre]
+        s.actual = nombre
+        s.tabs.select(s.NOMBRES.index(nombre))
+        if p._sucia:  # la ventana cambió de tamaño mientras estaba oculta
+            p._sucia = False
+            s.vidriar(p)
+        p.on_show()  # actualiza datos y gráficos con la página aún oculta
+        s.update_idletasks()
+        p.tkraise()
+
+    def select_species(s, sid, ir=False):
+        s.sel_id = sid
+        if ir:
+            s.goto("Catálogo")
+            s.paginas["Catálogo"].refresh()
+        else:
+            s.paginas["Catálogo"].mostrar(next((x for x in s.data if x["id"] == sid), None))
+
+    def set_familia(s, fam):
+        s.f["family"].set("Todas" if s.f["family"].get() == fam else fam)
+
+    def set_rango(s, r):
+        s.f["rank"].set("Todos" if s.f["rank"].get() == r else r)
+
+    def set_pais(s, nombre_es):
+        en = s._es2en.get(nombre_es, "Todos")
+        nuevo = "Todos" if s.f["country"].get() == en else en
+        s.cb_pais.set(PAISES_ES.get(nuevo, nuevo))
+        s.f["country"].set(nuevo)
+
+    def set_pais_mapa(s, pais):
+        s.sel_pais = pais
+        s.paginas["Mapa"].refresh()
+
+    def limpiar(s):
+        for k, v in FILTROS_BASE.items():
+            s.f[k].set(v)
+        s.cb_pais.set("Todos")
+        s.cb_orden.set(ORDENES["complete"])
+        s.sel_pais = None
+        s.toast("Consulta restablecida")
+
+    def exportar(s):
+        ruta = filedialog.asksaveasfilename(defaultextension=".csv", initialfile="especies_filtradas.csv",
+                                            filetypes=[("CSV", "*.csv")])
+        if ruta:
+            exportar_csv(ruta, s.filtered)
+            s.toast(f"Exportadas {len(s.filtered)} especies")
+
+    def toast(s, msg):
+        s.toast_lbl.config(text=msg)
+        s.toast_lbl.place(relx=0.5, rely=1.05, anchor="s")
+        s.toast_lbl.lift()
+        tween(s.toast_lbl, 350, lambda t: s.toast_lbl.place(relx=0.5, rely=1.05 - 0.09 * t, anchor="s"), key="in")
+        s.after(2200, lambda: tween(s.toast_lbl, 300, lambda t: s.toast_lbl.place(relx=0.5, rely=0.96 + 0.09 * t, anchor="s"),
+                                    end=s.toast_lbl.place_forget, key="in"))
+
+    # ---------- persistencia ----------
+    def _leer_estado(s):
+        try:
+            with open(RUTA_ESTADO, encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+
+    def _cerrar(s):
+        try:
+            with open(RUTA_ESTADO, "w", encoding="utf-8") as fh:
+                json.dump({"filtros": s.valores(), "cola": s.cola, "pestana": s.actual}, fh, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+        s.destroy()
+
+
+if __name__ == "__main__":
+    App().mainloop()
